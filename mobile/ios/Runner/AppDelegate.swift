@@ -39,45 +39,89 @@ enum WidgetBridge {
   static func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "isAvailable":
-      result(containerURL() != nil)
+      // The widget extension needs iOS 17.
+      if #available(iOS 17.0, *) {
+        result(containerURL() != nil)
+      } else {
+        result(false)
+      }
 
     case "update":
       guard let args = call.arguments as? [String: Any], let dir = containerURL() else {
         result(false)
         return
       }
-      let generation = currentGeneration(in: dir)
+      var generation = currentGeneration(in: dir)
+      let snapshotURL = dir.appendingPathComponent(snapshotFile)
+      var ok = true
       if var config = args["config"] as? [String: Any] {
+        // Balances saved under another key, server or proxy headers belong to
+        // that connection (a header can select another tenant), so drop them.
+        // A new generation also makes a widget fetch still running with the
+        // old connection discard its result.
+        if let old = readObject(at: dir.appendingPathComponent(configFile)),
+           (old["generation"] as? Int ?? 0) == generation,
+           !sameConnection(old, config) {
+          // Without the new generation an old fetch could save its result
+          // under the new connection, so change nothing and report failure.
+          guard write(["generation": generation + 1], to: dir.appendingPathComponent(generationFile)) else {
+            result(false)
+            return
+          }
+          generation += 1
+          try? FileManager.default.removeItem(at: snapshotURL)
+        }
         config["generation"] = generation
-        write(config, to: dir.appendingPathComponent(configFile))
+        ok = write(config, to: dir.appendingPathComponent(configFile)) && ok
       }
       if var snapshot = args["snapshot"] as? [String: Any] {
         // Cached data only fills an empty widget; it never replaces newer data.
         let replaceExisting = args["replaceExisting"] as? Bool ?? true
         if replaceExisting || !hasSnapshot(in: dir, generation: generation) {
           snapshot["generation"] = generation
-          write(snapshot, to: dir.appendingPathComponent(snapshotFile))
+          ok = write(snapshot, to: snapshotURL) && ok
+        } else if let netWorth = snapshot["netWorth"] as? String,
+                  let loadedAt = snapshot["netWorthUpdatedAt"] as? String,
+                  var existing = readObject(at: snapshotURL),
+                  let existingAt = (existing["netWorthUpdatedAt"] ?? existing["updatedAt"]) as? String,
+                  loadedAt > existingAt {
+          // Keep the saved accounts but take the net worth if it is newer than
+          // the saved one. Both times are ISO 8601 UTC with whole seconds, so
+          // they compare as strings.
+          existing["netWorth"] = netWorth
+          existing["netWorthUpdatedAt"] = loadedAt
+          ok = write(existing, to: snapshotURL) && ok
         }
       }
       WidgetCenter.shared.reloadAllTimelines()
-      result(true)
+      result(ok)
 
     case "clear":
-      if let dir = containerURL() {
-        // Invalidate first, so a widget fetch already in progress can't save
-        // the old account's data after the files are deleted.
-        let next: [String: Any] = ["generation": currentGeneration(in: dir) + 1]
-        write(next, to: dir.appendingPathComponent(generationFile))
-        for name in [configFile, snapshotFile] {
-          try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
-        }
+      guard let dir = containerURL() else {
+        result(true)  // No shared storage, so nothing to clear.
+        return
+      }
+      // Invalidate first, so a widget fetch already in progress can't save
+      // the old account's data after the files are deleted. If that fails,
+      // report it: the files are still deleted, but the caller retries.
+      let next: [String: Any] = ["generation": currentGeneration(in: dir) + 1]
+      let invalidated = write(next, to: dir.appendingPathComponent(generationFile))
+      for name in [configFile, snapshotFile] {
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
       }
       WidgetCenter.shared.reloadAllTimelines()
-      result(true)
+      result(invalidated)
 
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  /// Same server, key and proxy headers (privacy settings don't matter).
+  private static func sameConnection(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+    a["apiKey"] as? String == b["apiKey"] as? String
+      && a["baseUrl"] as? String == b["baseUrl"] as? String
+      && (a["headers"] as? [String: String] ?? [:]) == (b["headers"] as? [String: String] ?? [:])
   }
 
   private static func readObject(at url: URL) -> [String: Any]? {
@@ -94,10 +138,16 @@ enum WidgetBridge {
     return (snapshot["generation"] as? Int ?? 0) == generation
   }
 
-  private static func write(_ object: Any, to url: URL) {
+  @discardableResult
+  private static func write(_ object: Any, to url: URL) -> Bool {
     guard JSONSerialization.isValidJSONObject(object),
-          let data = try? JSONSerialization.data(withJSONObject: object) else { return }
-    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+          let data = try? JSONSerialization.data(withJSONObject: object) else { return false }
+    do {
+      try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+      return true
+    } catch {
+      return false
+    }
   }
 
   /// Sideloading tools rename the App Group when re-signing, so try each likely

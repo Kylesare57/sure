@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../l10n/app_localizations.dart';
+
 import '../providers/accounts_provider.dart';
 import '../services/api_config.dart';
 import '../services/widget_bridge_service.dart';
@@ -20,7 +22,9 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
   final _controller = TextEditingController();
 
   bool _loading = true;
+  bool _loadFailed = false;
   bool _saving = false;
+  bool _removing = false;
   bool _available = false;
   bool _hasWidgetKey = false;
   String? _message;
@@ -39,49 +43,94 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
   }
 
   Future<void> _load() async {
-    final available = await _bridge.isAvailable();
-    final key = await _bridge.getWidgetApiKey();
+    if (_loadFailed) {
+      setState(() {
+        _loadFailed = false;
+        _loading = true;
+      });
+    }
+    try {
+      final available = await _bridge.isAvailable();
+      final key = await _bridge.getWidgetApiKey();
+      if (!mounted) return;
+      setState(() {
+        _available = available;
+        _hasWidgetKey = key != null && key.isNotEmpty;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+      });
+    }
+  }
+
+  /// Shares the balances the app already has, so the widget isn't left empty.
+  Future<void> _shareAppBalances(int epoch) async {
     if (!mounted) return;
-    setState(() {
-      _available = available;
-      _hasWidgetKey = key != null && key.isNotEmpty;
-      _loading = false;
-    });
+    final provider = Provider.of<AccountsProvider>(context, listen: false);
+    if (provider.accounts.isEmpty) return;
+    await _bridge.syncAccounts(
+      provider.accounts,
+      fromServer: false,
+      netWorth: provider.isBalanceSheetStale ? null : provider.netWorthFormatted,
+      sinceEpoch: epoch,
+    );
   }
 
   Future<void> _save() async {
     final key = _controller.text.trim();
     if (key.isEmpty) return;
+    // Read before testing the key, so a logout during the test drops the save.
+    final epoch = _bridge.epoch;
     setState(() {
       _saving = true;
       _message = null;
     });
 
-    final error = await _bridge.testApiKey(key);
-    if (error == null) {
-      await _bridge.setWidgetApiKey(key);
-      if (context.mounted) {
-        final provider = Provider.of<AccountsProvider>(context, listen: false);
-        final accounts = provider.accounts;
-        // With a key saved the widget fetches fresh data itself; this only
-        // fills it if it has nothing yet.
-        if (accounts.isNotEmpty) {
-          await _bridge.syncAccounts(
-            accounts,
-            fromServer: false,
-            netWorth: provider.isBalanceSheetStale ? null : provider.netWorthFormatted,
-          );
+    final l10n = AppLocalizations.of(context);
+    final test = await _bridge.testApiKey(key);
+    String? error = switch (test.failure) {
+      null => null,
+      WidgetKeyTestFailure.rejected => l10n.widgetSettingsKeyRejected,
+      WidgetKeyTestFailure.serverError => l10n.widgetSettingsServerError(test.statusCode ?? 0),
+      WidgetKeyTestFailure.unreachable => l10n.widgetSettingsUnreachable,
+    };
+    if (error == null && !_bridge.canSaveWidgetKey) {
+      error = l10n.widgetSettingsSaveFailed;
+    } else if (error == null) {
+      try {
+        if (await _bridge.setWidgetApiKey(key, sinceEpoch: epoch)) {
+          // With a key saved the widget fetches fresh data itself; this only
+          // fills it if it has nothing yet.
+          await _shareAppBalances(epoch);
+        } else {
+          error = epoch == _bridge.epoch
+              ? l10n.widgetSettingsSaveNotShared
+              : l10n.widgetSettingsLoggedOutNotSaved;
         }
+      } catch (_) {
+        error = l10n.widgetSettingsSaveFailed;
       }
     }
+
+    // The key may be stored even if the widget couldn't be updated; show
+    // what is actually saved.
+    bool? stored;
+    try {
+      stored = await _bridge.getWidgetApiKey() != null;
+    } catch (_) {}
 
     if (!mounted) return;
     setState(() {
       _saving = false;
+      if (stored != null) _hasWidgetKey = stored;
       if (error == null) {
         _hasWidgetKey = true;
         _controller.clear();
-        _message = 'Saved. The widget will refresh on its own now.';
+        _message = l10n.widgetSettingsSaved;
         _messageIsError = false;
       } else {
         _message = error;
@@ -91,15 +140,43 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
   }
 
   Future<void> _remove() async {
-    await _bridge.setWidgetApiKey(null);
+    final l10n = AppLocalizations.of(context);
+    final epoch = _bridge.epoch;
+    setState(() {
+      _removing = true;
+      _message = null;
+    });
+    String? error;
+    try {
+      if (!await _bridge.setWidgetApiKey(null, sinceEpoch: epoch)) {
+        // The key is gone from this device, but the widget may still have it.
+        error = epoch == _bridge.epoch
+            ? l10n.widgetSettingsRemoveNotShared
+            : l10n.widgetSettingsLoggedOutCleared;
+      }
+    } catch (_) {
+      error = l10n.widgetSettingsRemoveFailed;
+    }
+    if (error != null) {
+      if (!mounted) return;
+      setState(() {
+        _removing = false;
+        _message = error;
+        _messageIsError = true;
+      });
+      return;
+    }
+    // A key change drops the widget's saved balances; refill them.
+    await _shareAppBalances(epoch);
     // When logged in with an API key, the widget falls back to that key.
     final stillRefreshing = await _bridge.effectiveApiKey() != null;
     if (!mounted) return;
     setState(() {
+      _removing = false;
       _hasWidgetKey = false;
       _message = stillRefreshing
-          ? 'Removed. The widget will keep refreshing using the API key you logged in with.'
-          : 'Removed. The widget will only show balances from when you last opened the app.';
+          ? l10n.widgetSettingsRemovedLoginKey
+          : l10n.widgetSettingsRemovedNoRefresh;
       _messageIsError = false;
     });
   }
@@ -107,13 +184,32 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final l10n = AppLocalizations.of(context);
     final usingLoginKey = !_hasWidgetKey && ApiConfig.isApiKeyAuth;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Home Screen Widget')),
+      appBar: AppBar(title: Text(l10n.widgetSettingsTitle)),
       body: SafeArea(
         child: _loading
             ? const Center(child: CircularProgressIndicator())
+            : _loadFailed
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        l10n.widgetSettingsLoadFailed,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodyMedium,
+                      ),
+                      const SizedBox(height: 12),
+                      ElevatedButton(onPressed: _load, child: Text(l10n.commonTryAgain)),
+                    ],
+                  ),
+                ),
+              )
             : ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
@@ -121,8 +217,9 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
                     Padding(
                       padding: const EdgeInsets.only(bottom: 16),
                       child: Text(
-                        'The widget can only reach this server over HTTPS. Plain HTTP '
-                        'works for IP addresses and .local names only.',
+                        WidgetBridgeService.isValidServerUrl(ApiConfig.baseUrl)
+                            ? l10n.widgetSettingsHttpsOnly
+                            : l10n.widgetSettingsInvalidUrl,
                         style: theme.textTheme.bodyMedium
                             ?.copyWith(color: theme.colorScheme.error),
                       ),
@@ -131,8 +228,7 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
                     Padding(
                       padding: const EdgeInsets.only(bottom: 16),
                       child: Text(
-                        'This build can\'t reach the widget\'s shared storage (App Group). '
-                        'Reinstall it with the App Group entitlement.',
+                        l10n.widgetSettingsNoAppGroup,
                         style: theme.textTheme.bodyMedium
                             ?.copyWith(color: theme.colorScheme.error),
                       ),
@@ -140,27 +236,27 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
                   SureListGroup(
                     children: [
                       SureListRow(
-                        title: 'Auto refresh',
+                        title: l10n.widgetSettingsAutoRefresh,
                         subtitle: _hasWidgetKey
-                            ? 'On, using the widget API key'
+                            ? l10n.widgetSettingsAutoRefreshWidgetKey
                             : usingLoginKey
-                                ? 'On, using the API key you logged in with'
-                                : 'Off. Add an API key below',
+                                ? l10n.widgetSettingsAutoRefreshLoginKey
+                                : l10n.widgetSettingsAutoRefreshOff,
                       ),
-                      SureListRow(title: 'Server', subtitle: ApiConfig.baseUrl),
+                      SureListRow(title: l10n.widgetSettingsServer, subtitle: ApiConfig.baseUrl),
                       if (_hasWidgetKey)
                         SureListRow(
-                          title: 'Remove widget API key',
+                          title: l10n.widgetSettingsRemoveKey,
                           destructive: true,
-                          onTap: _remove,
+                          // Not while a replacement is being tested and saved:
+                          // that save would put a key back after the removal.
+                          onTap: _saving || _removing ? null : _remove,
                         ),
                     ],
                   ),
                   const SizedBox(height: 24),
                   Text(
-                    'Create an API key with Read access in Sure on the web '
-                    '(Settings → API Keys) and paste it here. The widget uses it '
-                    'to refresh balances without opening the app.',
+                    l10n.widgetSettingsInstructions,
                     style: theme.textTheme.bodyMedium,
                   ),
                   const SizedBox(height: 12),
@@ -170,20 +266,20 @@ class _WidgetSettingsScreenState extends State<WidgetSettingsScreen> {
                     autocorrect: false,
                     enableSuggestions: false,
                     decoration: InputDecoration(
-                      labelText: _hasWidgetKey ? 'Replace widget API key' : 'Widget API key',
+                      labelText: _hasWidgetKey ? l10n.widgetSettingsReplaceKey : l10n.widgetSettingsKey,
                       border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 12),
                   ElevatedButton(
-                    onPressed: _saving ? null : _save,
+                    onPressed: _saving || _removing ? null : _save,
                     child: _saving
                         ? const SizedBox(
                             height: 18,
                             width: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Text('Test and save'),
+                        : Text(l10n.widgetSettingsTestAndSave),
                   ),
                   if (_message != null) ...[
                     const SizedBox(height: 12),
