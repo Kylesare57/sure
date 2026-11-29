@@ -465,5 +465,6 @@
   "paydaysSimulateHint": "Endast widgeten. När en lön kommer visar widgeten det här kontot med halva lönen undanhållen i 7 dagar och räknar sedan den dagen som lönedag. Appen, Sure och widgetens nettoförmögenhet visar de verkliga beloppen. Bara insättningar vars namn innehåller alla dessa ord räknas.",
   "paydaysNextPayday": "Nästa lönedag",
   "paydaysCountdown": "{days, plural, =0{Lönedag idag} =1{Lönedag imorgon} other{Lönedag om {days} dagar}}",
-  "paydaysSaveFailed": "Det gick inte att spara lönedagar för widgeten."
+  "paydaysSaveFailed": "Det gick inte att spara lönedagar för widgeten.",
+  "paydaysLoadFailed": "Det gick inte att läsa lönedagarna som sparats på den här enheten."
 }

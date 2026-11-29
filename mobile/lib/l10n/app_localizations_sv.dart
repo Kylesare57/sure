@@ -1618,4 +1618,8 @@ class AppLocalizationsSv extends AppLocalizations {
   @override
   String get paydaysSaveFailed =>
       'Det gick inte att spara lönedagar för widgeten.';
+
+  @override
+  String get paydaysLoadFailed =>
+      'Det gick inte att läsa lönedagarna som sparats på den här enheten.';
 }
