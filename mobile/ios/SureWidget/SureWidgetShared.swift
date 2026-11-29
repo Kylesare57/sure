@@ -39,6 +39,10 @@ struct SureWidgetSnapshot: Codable, Sendable {
     /// Latest payroll deposit per account whose payday schedule simulates
     /// weekly pay (see `PaySchedule.weeklyHold`).
     var paychecks: [String: Paycheck]?
+    /// Shared by the app from its offline cache rather than fetched just now.
+    var cached: Bool?
+    /// The cache had no update times, so `updatedAt` is only when it was shared.
+    var timeUnknown: Bool?
     var generation: Int?
 }
 
