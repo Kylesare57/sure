@@ -10,6 +10,8 @@ struct SureWidgetConfig: Codable, Sendable {
     var headers: [String: String]
     var apiKey: String?
     var generation: Int?
+    /// The app's privacy mode. Missing (older app versions) counts as on.
+    var hideBalances: Bool?
 }
 
 struct SureWidgetAccount: Codable, Sendable, Identifiable, Hashable {
@@ -31,6 +33,9 @@ struct SureWidgetSnapshot: Codable, Sendable {
     var accounts: [SureWidgetAccount]
     /// Server-formatted net worth from /api/v1/balance_sheet.
     var netWorth: String?
+    /// When the app loaded `netWorth`, if it came from the app's cache rather
+    /// than the widget's own fetch.
+    var netWorthUpdatedAt: Date?
     var generation: Int?
 }
 
@@ -111,7 +116,13 @@ enum SureWidgetStore {
         return snapshot
     }
 
-    static func saveSnapshot(_ snapshot: SureWidgetSnapshot) { write(snapshot, to: snapshotFile) }
+    /// Saves a snapshot unless the user logged out since it was fetched. The
+    /// snapshot keeps its generation, so even a save that races a logout is
+    /// ignored by `loadSnapshot` afterwards.
+    static func saveSnapshot(_ snapshot: SureWidgetSnapshot) {
+        guard (snapshot.generation ?? 0) == currentGeneration() else { return }
+        write(snapshot, to: snapshotFile)
+    }
 
     private static func read<T: Decodable>(_ type: T.Type, from name: String) -> T? {
         guard let url = containerURL()?.appendingPathComponent(name),
@@ -138,10 +149,15 @@ enum SureWidgetFetchError: Error {
     case notConfigured
     case badURL
     case unauthorized
+    case tooManyAccounts
     case http(Int)
 }
 
 enum SureWidgetAPI {
+    /// Accounts are fetched 100 per page; more pages than this is treated as an
+    /// error, so a partial list is never saved as current.
+    static let maxPages = 10
+
     /// Fetches every account from the Sure server with the widget's API key.
     static func fetchAccounts(config: SureWidgetConfig) async throws -> [SureWidgetAccount] {
         guard let apiKey = config.apiKey, !apiKey.isEmpty else { throw SureWidgetFetchError.notConfigured }
@@ -156,7 +172,7 @@ enum SureWidgetAPI {
         sessionConfig.timeoutIntervalForResource = 25
         let session = URLSession(configuration: sessionConfig)
 
-        while page <= totalPages && page <= 10 {
+        while page <= totalPages {
             guard let url = URL(string: "\(base)/api/v1/accounts?page=\(page)&per_page=100") else {
                 throw SureWidgetFetchError.badURL
             }
@@ -167,7 +183,7 @@ enum SureWidgetAPI {
 
             let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 401 { throw SureWidgetFetchError.unauthorized }
+            if status == 401 || status == 403 { throw SureWidgetFetchError.unauthorized }
             guard status == 200 else { throw SureWidgetFetchError.http(status) }
 
             let decoded = try JSONDecoder().decode(AccountsResponse.self, from: data)
@@ -175,6 +191,7 @@ enum SureWidgetAPI {
                 .filter { $0.status == nil || $0.status == "active" }
                 .map(\.widgetAccount)
             totalPages = decoded.pagination?.totalPages ?? 1
+            if totalPages > maxPages { throw SureWidgetFetchError.tooManyAccounts }
             page += 1
         }
         return accounts
@@ -204,6 +221,11 @@ enum SureWidgetAPI {
         let generation = SureWidgetStore.currentGeneration()
         let saved = SureWidgetStore.loadSnapshot()
         guard let config = SureWidgetStore.loadConfig(), config.apiKey?.isEmpty == false else {
+            // The configuration may have been cleared by a logout after the
+            // snapshot was loaded.
+            if let saved, (saved.generation ?? 0) != SureWidgetStore.currentGeneration() {
+                return (nil, false, true)
+            }
             return (saved, false, true)
         }
         do {
@@ -215,7 +237,14 @@ enum SureWidgetAPI {
                                               netWorth: netWorth, generation: generation)
             SureWidgetStore.saveSnapshot(snapshot)
             return (snapshot, true, false)
+        } catch SureWidgetFetchError.unauthorized {
+            // The key was revoked or lacks access: ask for a new one instead of
+            // showing old balances.
+            return (nil, false, true)
         } catch {
+            // Same check on failure: after a logout, don't fall back to the
+            // previous account's saved balances.
+            guard SureWidgetStore.currentGeneration() == generation else { return (nil, false, true) }
             return (saved, false, false)
         }
     }

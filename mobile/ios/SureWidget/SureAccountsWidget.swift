@@ -9,24 +9,27 @@ struct AccountsEntry: TimelineEntry {
     let snapshot: SureWidgetSnapshot?
     let isLive: Bool
     let needsSetup: Bool
+    /// The app's privacy mode: balances and net worth are masked.
+    let hideBalances: Bool
     let configuration: AccountsWidgetIntent
 
     static func placeholder(_ configuration: AccountsWidgetIntent = AccountsWidgetIntent()) -> AccountsEntry {
         AccountsEntry(
             date: Date(),
             snapshot: SureWidgetSnapshot(updatedAt: Date(), accounts: [
-                SureWidgetAccount(id: "1", name: "Checking", balance: "$2,450.12", balanceCents: 245012,
-                                  currency: "USD", classification: "asset", accountType: "depository",
-                                  institutionName: "Credit Union"),
-                SureWidgetAccount(id: "2", name: "Savings", balance: "$8,100.00", balanceCents: 810000,
-                                  currency: "USD", classification: "asset", accountType: "depository",
-                                  institutionName: "Credit Union"),
-                SureWidgetAccount(id: "3", name: "Roth IRA", balance: "$15,320.44", balanceCents: 1532044,
-                                  currency: "USD", classification: "asset", accountType: "investment",
-                                  institutionName: "Brokerage"),
+                SureWidgetAccount(id: "1", name: String(localized: "Checking"), balance: "$2,450.12",
+                                  balanceCents: 245012, currency: "USD", classification: "asset",
+                                  accountType: "depository", institutionName: String(localized: "Credit Union")),
+                SureWidgetAccount(id: "2", name: String(localized: "Savings"), balance: "$8,100.00",
+                                  balanceCents: 810000, currency: "USD", classification: "asset",
+                                  accountType: "depository", institutionName: String(localized: "Credit Union")),
+                SureWidgetAccount(id: "3", name: String(localized: "Retirement"), balance: "$15,320.44",
+                                  balanceCents: 1532044, currency: "USD", classification: "asset",
+                                  accountType: "investment", institutionName: String(localized: "Brokerage")),
             ]),
             isLive: true,
             needsSetup: false,
+            hideBalances: false,
             configuration: configuration
         )
     }
@@ -55,14 +58,21 @@ struct AccountsProvider: AppIntentTimelineProvider {
     }
 
     private func makeEntry(_ configuration: AccountsWidgetIntent) async -> AccountsEntry {
+        let config = SureWidgetStore.loadConfig()
+        // Fail closed like the app: mask unless the app said not to.
+        let hideBalances = config?.hideBalances ?? true
         if let saved = SureWidgetStore.loadSnapshot(),
            Date().timeIntervalSince(saved.updatedAt) < reuseWindow {
-            return AccountsEntry(date: Date(), snapshot: saved, isLive: true, needsSetup: false,
-                                 configuration: configuration)
+            // Fresh data from the app or a refresh just now. Without a key the
+            // widget can't refresh it itself, so show that.
+            let hasKey = config?.apiKey?.isEmpty == false
+            return AccountsEntry(date: Date(), snapshot: saved, isLive: hasKey, needsSetup: !hasKey,
+                                 hideBalances: hideBalances, configuration: configuration)
         }
         let result = await SureWidgetAPI.refreshSnapshot()
         return AccountsEntry(date: Date(), snapshot: result.snapshot, isLive: result.isLive,
-                             needsSetup: result.needsSetup, configuration: configuration)
+                             needsSetup: result.needsSetup, hideBalances: hideBalances,
+                             configuration: configuration)
     }
 }
 
@@ -86,9 +96,15 @@ extension AccountsEntry {
 
     /// Net worth as computed by the server (in the family's currency), if loaded.
     var netWorth: String? {
-        guard configuration.showNetWorth else { return nil }
-        return snapshot?.netWorth
+        guard configuration.showNetWorth, let netWorth = snapshot?.netWorth else { return nil }
+        return hideBalances ? AccountsEntry.masked : netWorth
     }
+
+    func balance(of account: SureWidgetAccount) -> String {
+        hideBalances ? AccountsEntry.masked : account.balance
+    }
+
+    static let masked = "••••"
 }
 
 // MARK: - Views
@@ -121,21 +137,30 @@ private struct ListLayout: View {
 
     var body: some View {
         let accounts = entry.accounts
-        let shown = Array(accounts.prefix(maxRows))
-        let hidden = accounts.count - shown.count
+        let most = min(maxRows, accounts.count)
+        // Uses the largest row count that fits (large text sizes fit fewer), so
+        // "+N more" counts every account that isn't shown.
+        ViewThatFits(in: .vertical) {
+            ForEach(Array((0...most).reversed()), id: \.self) { count in
+                content(shown: Array(accounts.prefix(count)), hidden: accounts.count - count)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
+    }
 
+    private func content(shown: [SureWidgetAccount], hidden: Int) -> some View {
         VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             Header(entry: entry, compact: compact)
 
-            // Rows take whatever space is left and are clipped, so the header
-            // and footer always stay visible even with large text sizes.
             VStack(alignment: .leading, spacing: compact ? 4 : 5) {
                 ForEach(shown) { account in
-                    AccountRow(account: account, compact: compact)
+                    AccountRow(account: account, balance: entry.balance(of: account), compact: compact)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .clipped()
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+
+            Spacer(minLength: 0)
 
             HStack(spacing: 4) {
                 if hidden > 0 {
@@ -192,6 +217,8 @@ private struct Header: View {
 
 private struct AccountRow: View {
     let account: SureWidgetAccount
+    /// The balance to show (masked in privacy mode).
+    let balance: String
     let compact: Bool
 
     var body: some View {
@@ -217,7 +244,7 @@ private struct AccountRow: View {
     }
 
     private var balanceText: some View {
-        Text(account.balance)
+        Text(balance)
             .monospacedDigit()
             .lineLimit(1)
             .minimumScaleFactor(0.7)
@@ -229,21 +256,37 @@ private struct AccountRow: View {
 private struct LockScreenView: View {
     let entry: AccountsEntry
 
+    /// Same indicators as the home screen layout: a key when auto refresh is
+    /// off, no signal when the last refresh failed.
+    private var statusIcon: String? {
+        if entry.needsSetup { return "key" }
+        if !entry.isLive { return "wifi.slash" }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(entry.accounts.prefix(3))) { account in
+            ForEach(Array(entry.accounts.prefix(statusIcon == nil ? 3 : 2))) { account in
                 HStack {
                     Text(account.name)
                         .lineLimit(1)
                         .privacySensitive()
                     Spacer(minLength: 4)
-                    Text(account.balance)
+                    Text(entry.balance(of: account))
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .privacySensitive()
                 }
                 .font(.caption)
+            }
+            if let statusIcon, let updated = entry.snapshot?.updatedAt {
+                HStack(spacing: 4) {
+                    Image(systemName: statusIcon)
+                    Text(updated, style: .time)
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
         }
     }
@@ -259,7 +302,8 @@ private struct EmptyStateView: View {
                 Image(systemName: "creditcard")
                     .font(.title3)
             }
-            Text(needsSetup ? "Open Sure, then More → Home Screen Widget" : "Couldn't reach your Sure server")
+            Text(needsSetup ? LocalizedStringKey("Open Sure, then More → Home Screen Widget")
+                            : LocalizedStringKey("Couldn't reach your Sure server"))
                 .font(.caption)
             if !needsSetup && !compact {
                 Button(intent: RefreshAccountsIntent()) {

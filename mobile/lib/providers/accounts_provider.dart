@@ -28,6 +28,7 @@ class AccountsProvider with ChangeNotifier {
   String? _liabilitiesFormatted;
   String? _familyCurrency;
   bool _isBalanceSheetStale = false;
+  DateTime? _netWorthLoadedAt;
 
   List<Account> get accounts => _accounts;
   bool get isLoading => _isLoading;
@@ -94,36 +95,58 @@ class AccountsProvider with ChangeNotifier {
   }
 
   /// Fetch accounts (offline-first approach)
+  ///
+  /// [cacheIsFresh] means the offline cache was just rewritten from the server
+  /// (by a full sync), so it is shared with the widget as current data. Pass
+  /// the widget epoch read before that sync as [widgetEpoch].
   Future<bool> fetchAccounts({
     required String accessToken,
     bool forceSync = false,
+    bool cacheIsFresh = false,
+    int? widgetEpoch,
   }) async {
     _isLoading = true;
     _errorMessage = null;
     notifyListeners();
 
-    unawaited(WidgetBridgeService.instance.pushConfig());
+    // Read before any awaits, so a logout during the fetch drops these writes.
+    final epoch = widgetEpoch ?? WidgetBridgeService.instance.epoch;
+    unawaited(WidgetBridgeService.instance.pushConfig(sinceEpoch: epoch));
 
     try {
       // Always load from local storage first for instant display
       final cachedAccounts = await _offlineStorage.getAccounts();
+      var fetchedFromServer = cacheIsFresh;
       if (cachedAccounts.isNotEmpty) {
         _accounts = cachedAccounts;
         _isInitializing = false;
         notifyListeners();
       }
 
-      // If online and (force sync, no cached data, or a cache that may be the
-      // truncated first page older versions saved), fetch from server
+      // If online and (force sync, no cached data, a cache that may be the
+      // truncated first page older versions saved, or a widget that only
+      // takes server data after a logout), fetch from server
       final isOnline = _connectivityService?.isOnline ?? false;
       final maybeTruncated =
           cachedAccounts.length == AccountsService.legacyPageSize;
-      var fetchedFromServer = false;
+      final widgetNeedsServer =
+          await WidgetBridgeService.instance.wantsServerAccounts();
       if (isOnline &&
-          (forceSync || cachedAccounts.isEmpty || maybeTruncated)) {
+          !cacheIsFresh &&
+          (forceSync ||
+              cachedAccounts.isEmpty ||
+              maybeTruncated ||
+              widgetNeedsServer)) {
         final result = await _accountsService.getAllAccounts(
           accessToken: accessToken,
         );
+        // Started before a logout: drop it, so it can't refill the cache or
+        // the widget with the previous account's data.
+        if (epoch != WidgetBridgeService.instance.epoch) {
+          _isLoading = false;
+          notifyListeners();
+          return false;
+        }
 
         if (result['success'] == true && result.containsKey('accounts')) {
           final serverAccounts =
@@ -156,12 +179,16 @@ class AccountsProvider with ChangeNotifier {
       }
 
       // Cached accounts are shared too, so the widget has data even when it
-      // can't fetch on its own; they never replace newer widget data.
-      if (_accounts.isNotEmpty) {
+      // can't fetch on its own; they never replace newer widget data. A server
+      // result is always shared, even when empty, so removed accounts leave
+      // the widget too.
+      if (fetchedFromServer || _accounts.isNotEmpty) {
         unawaited(WidgetBridgeService.instance.syncAccounts(
           _accounts,
           fromServer: fetchedFromServer,
           netWorth: _isBalanceSheetStale ? null : _netWorthFormatted,
+          netWorthAt: _netWorthLoadedAt,
+          sinceEpoch: epoch,
         ));
       }
 
@@ -220,6 +247,7 @@ class AccountsProvider with ChangeNotifier {
         _assetsFormatted = assets?['formatted'] as String?;
         _liabilitiesFormatted = liabilities?['formatted'] as String?;
         _isBalanceSheetStale = false;
+        _netWorthLoadedAt = DateTime.now();
       } else {
         // Keep existing values but mark as stale
         if (_netWorthFormatted != null) {
@@ -248,6 +276,7 @@ class AccountsProvider with ChangeNotifier {
     _liabilitiesFormatted = null;
     _familyCurrency = null;
     _isBalanceSheetStale = false;
+    _netWorthLoadedAt = null;
     notifyListeners();
   }
 
