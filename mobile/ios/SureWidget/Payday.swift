@@ -11,7 +11,6 @@ struct PaySchedule: Codable, Equatable, Hashable, Sendable {
 
     /// Day of the month meaning "the last day", whatever the month's length.
     static let lastDay = 31
-    static let defaultPayrollMatch = "Insperi PAYROLL"
 
     var frequency: Frequency
     /// Weekly and every-2-weeks: any payday, past or future, as "yyyy-MM-dd".
@@ -43,7 +42,7 @@ struct PaySchedule: Codable, Equatable, Hashable, Sendable {
         weekendToFriday = try c.decodeIfPresent(Bool.self, forKey: .weekendToFriday) ?? true
         daysEarly = try c.decodeIfPresent(Int.self, forKey: .daysEarly) ?? 0
         simulateWeekly = try c.decodeIfPresent(Bool.self, forKey: .simulateWeekly) ?? false
-        payrollMatch = try c.decodeIfPresent(String.self, forKey: .payrollMatch) ?? Self.defaultPayrollMatch
+        payrollMatch = try c.decodeIfPresent(String.self, forKey: .payrollMatch) ?? ""
     }
 
     /// Is this transaction name a payroll deposit for this schedule?

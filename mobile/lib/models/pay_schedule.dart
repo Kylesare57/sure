@@ -9,7 +9,6 @@ enum PayFrequency { weekly, biweekly, semimonthly, monthly }
 class PaySchedule {
   /// Day of the month meaning "the last day", whatever the month's length.
   static const int lastDay = 31;
-  static const String defaultPayrollMatch = 'Insperi PAYROLL';
 
   final PayFrequency frequency;
 
@@ -30,7 +29,8 @@ class PaySchedule {
   /// Every 2 weeks only: the widget treats each paycheck as two weekly ones.
   final bool simulateWeekly;
 
-  /// Words a payroll deposit's name contains (all of them, any case).
+  /// Words a payroll deposit's name contains (all of them, any case). Empty
+  /// until the user enters them, so nothing counts as a paycheck by default.
   final String payrollMatch;
 
   const PaySchedule({
@@ -41,7 +41,7 @@ class PaySchedule {
     this.weekendToFriday = true,
     this.daysEarly = 0,
     this.simulateWeekly = false,
-    this.payrollMatch = defaultPayrollMatch,
+    this.payrollMatch = '',
   });
 
   /// A new every-2-weeks schedule anchored on [today].
@@ -62,7 +62,7 @@ class PaySchedule {
       weekendToFriday: json['weekendToFriday'] as bool? ?? true,
       daysEarly: (json['daysEarly'] as num?)?.toInt() ?? 0,
       simulateWeekly: json['simulateWeekly'] as bool? ?? false,
-      payrollMatch: json['payrollMatch'] as String? ?? defaultPayrollMatch,
+      payrollMatch: json['payrollMatch'] as String? ?? '',
     );
   }
 

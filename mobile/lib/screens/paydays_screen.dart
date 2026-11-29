@@ -288,7 +288,7 @@ class _PaydayEditorState extends State<_PaydayEditor> {
                     autocorrect: false,
                     decoration: InputDecoration(
                       labelText: l.paydaysPayrollMatch,
-                      hintText: PaySchedule.defaultPayrollMatch,
+                      hintText: 'PAYROLL',
                       border: const OutlineInputBorder(),
                     ),
                     onChanged: (v) => _apply(draft: _draft.copyWith(payrollMatch: v.trim())),
