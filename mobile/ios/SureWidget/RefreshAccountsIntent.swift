@@ -29,6 +29,12 @@ struct AccountsWidgetIntent: WidgetConfigurationIntent {
 
     @Parameter(title: "Show net worth", default: true)
     var showNetWorth: Bool
+
+    /// Accounts that show "Payday in N days" under their name. Schedules are
+    /// set in the app (More → Home Screen Widget → Paydays).
+    @Parameter(title: "Payday Countdown",
+               description: "Accounts that show days until payday. Set paydays in the Sure app: More → Home Screen Widget → Paydays.")
+    var countdownAccounts: [WidgetAccountEntity]?
 }
 
 /// An account as it appears in the "Accounts" picker under "Edit Widget".

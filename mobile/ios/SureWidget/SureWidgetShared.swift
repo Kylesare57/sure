@@ -36,6 +36,9 @@ struct SureWidgetSnapshot: Codable, Sendable {
     /// When the app loaded `netWorth`, if it came from the app's cache rather
     /// than the widget's own fetch.
     var netWorthUpdatedAt: Date?
+    /// Latest payroll deposit per account whose payday schedule simulates
+    /// weekly pay (see `PaySchedule.weeklyHold`).
+    var paychecks: [String: Paycheck]?
     var generation: Int?
 }
 
@@ -197,6 +200,46 @@ enum SureWidgetAPI {
         return accounts
     }
 
+    /// The latest payroll deposit (last 3 weeks) for each account whose schedule
+    /// simulates weekly pay. An account whose lookup fails keeps `fallback`'s
+    /// entry, so a hiccup doesn't drop the held amount.
+    static func fetchPaychecks(config: SureWidgetConfig, schedules: [String: PaySchedule],
+                               fallback: [String: Paycheck]?) async -> [String: Paycheck] {
+        var found: [String: Paycheck] = [:]
+        guard let apiKey = config.apiKey, !apiKey.isEmpty else { return fallback ?? [:] }
+        let base = config.baseUrl.hasSuffix("/") ? String(config.baseUrl.dropLast()) : config.baseUrl
+        let since = Calendar.current.date(byAdding: .day, value: -21, to: Date())?.isoDay ?? ""
+        for (id, schedule) in schedules where schedule.simulateWeekly && schedule.frequency == .biweekly {
+            var components = URLComponents(string: "\(base)/api/v1/transactions")
+            components?.queryItems = [
+                URLQueryItem(name: "account_id", value: id),
+                URLQueryItem(name: "start_date", value: since),
+                URLQueryItem(name: "per_page", value: "50"),
+            ]
+            if let word = schedule.payrollMatch.split(separator: " ").first {
+                components?.queryItems?.append(URLQueryItem(name: "search", value: String(word)))
+            }
+            guard let url = components?.url else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 15)
+            for (name, value) in config.headers { request.setValue(value, forHTTPHeaderField: name) }
+            request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let result = try? await URLSession(configuration: .ephemeral).data(for: request),
+                  (result.1 as? HTTPURLResponse)?.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(TransactionsResponse.self, from: result.0) else {
+                if let old = fallback?[id] { found[id] = old }
+                continue
+            }
+            let pay = decoded.transactions
+                .filter { $0.classification == "income" && $0.date >= since && schedule.isPayroll($0.name) }
+                .max { $0.date < $1.date }
+            if let pay, let cents = pay.amountCents ?? pay.signedAmountCents {
+                found[id] = Paycheck(day: String(pay.date.prefix(10)), cents: abs(cents))
+            }
+        }
+        return found
+    }
+
     /// Fetches the server-computed net worth. Returns nil if it can't be loaded,
     /// so the widget hides net worth rather than showing a stale or local sum.
     static func fetchNetWorth(config: SureWidgetConfig) async -> String? {
@@ -231,10 +274,13 @@ enum SureWidgetAPI {
         do {
             let accounts = try await fetchAccounts(config: config)
             let netWorth = await fetchNetWorth(config: config)
+            let paychecks = await fetchPaychecks(config: config, schedules: PaydayStore.load(),
+                                                 fallback: saved?.paychecks)
             // The user logged out while this was fetching: drop the result.
             guard SureWidgetStore.currentGeneration() == generation else { return (nil, false, true) }
-            let snapshot = SureWidgetSnapshot(updatedAt: Date(), accounts: accounts,
-                                              netWorth: netWorth, generation: generation)
+            let snapshot = SureWidgetSnapshot(updatedAt: Date(), accounts: accounts, netWorth: netWorth,
+                                              paychecks: paychecks.isEmpty ? nil : paychecks,
+                                              generation: generation)
             SureWidgetStore.saveSnapshot(snapshot)
             return (snapshot, true, false)
         } catch SureWidgetFetchError.unauthorized {
@@ -285,6 +331,22 @@ private struct AccountsResponse: Decodable {
 
     let accounts: [APIAccount]
     let pagination: Pagination?
+}
+
+private struct TransactionsResponse: Decodable {
+    struct Row: Decodable {
+        let date: String
+        let name: String
+        let classification: String?
+        let amountCents: Int?
+        let signedAmountCents: Int?
+        enum CodingKeys: String, CodingKey {
+            case date, name, classification
+            case amountCents = "amount_cents"
+            case signedAmountCents = "signed_amount_cents"
+        }
+    }
+    let transactions: [Row]
 }
 
 private struct BalanceSheetResponse: Decodable {

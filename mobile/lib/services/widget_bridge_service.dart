@@ -10,8 +10,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/account.dart';
+import '../models/pay_schedule.dart';
+import '../models/transaction.dart';
 import 'api_config.dart';
 import 'log_service.dart';
+import 'offline_storage_service.dart';
 import 'preferences_service.dart';
 
 /// Why [WidgetBridgeService.testApiKey] rejected a key.
@@ -175,6 +178,71 @@ class WidgetBridgeService {
     LogService.instance.warning('WidgetBridge', 'privacy setting not shared with the widget');
   }
 
+  /// Payday schedules per Sure account id (see [PaySchedule]), from the App
+  /// Group. Empty if there are none or they can't be read.
+  Future<Map<String, PaySchedule>> getPaydays() async {
+    if (!isSupported) return {};
+    try {
+      final json = await _channel.invokeMethod<String>('getPaydays') ?? '{}';
+      final decoded = jsonDecode(json);
+      if (decoded is! Map) return {};
+      return {
+        for (final entry in decoded.entries)
+          if (PaySchedule.fromJson(entry.value) case final schedule?)
+            entry.key as String: schedule,
+      };
+    } catch (e) {
+      LogService.instance.warning('WidgetBridge', 'paydays read failed: ${e.runtimeType}');
+      return {};
+    }
+  }
+
+  /// Saves the payday schedules for the widget. Returns whether they were written.
+  Future<bool> setPaydays(Map<String, PaySchedule> schedules) {
+    if (!isSupported) return Future.value(false);
+    return _enqueue(() async {
+      try {
+        final json = jsonEncode({for (final e in schedules.entries) e.key: e.value.toJson()});
+        return await _channel.invokeMethod<bool>('setPaydays', json) ?? false;
+      } catch (e) {
+        LogService.instance.warning('WidgetBridge', 'paydays write failed: ${e.runtimeType}');
+        return false;
+      }
+    });
+  }
+
+  /// The latest payroll deposit (last 3 weeks) in the app's offline cache for
+  /// each account whose schedule simulates weekly pay, as {day, cents}. Lets
+  /// the widget hold back half a paycheck even when it can't fetch on its own.
+  Future<Map<String, Map<String, Object>>> _appPaychecks() async {
+    final schedules = await getPaydays();
+    final since = PaySchedule.isoDay(DateTime.now().subtract(const Duration(days: 21)));
+    final found = <String, Map<String, Object>>{};
+    for (final entry in schedules.entries) {
+      final schedule = entry.value;
+      if (!schedule.simulateWeekly || schedule.frequency != PayFrequency.biweekly) continue;
+      try {
+        final rows = await OfflineStorageService().getTransactions(accountId: entry.key);
+        Transaction? pay;
+        for (final t in rows) {
+          if (t.nature == 'income' &&
+              t.date.compareTo(since) >= 0 &&
+              schedule.isPayroll(t.name) &&
+              (pay == null || t.date.compareTo(pay.date) > 0)) {
+            pay = t;
+          }
+        }
+        if (pay == null || pay.date.length < 10) continue;
+        final raw = (pay.amountDecimal ?? pay.amount).replaceAll(RegExp(r'[^\d.]'), '');
+        final cents = ((double.tryParse(raw) ?? 0) * 100).round();
+        if (cents > 0) found[entry.key] = {'day': pay.date.substring(0, 10), 'cents': cents};
+      } catch (e) {
+        LogService.instance.warning('WidgetBridge', 'paycheck lookup failed: ${e.runtimeType}');
+      }
+    }
+    return found;
+  }
+
   /// Whether the widget can connect to [baseUrl]. The widget extension
   /// enforces App Transport Security, which allows plain HTTP only to IP
   /// addresses, `.local` names and unqualified hostnames.
@@ -254,6 +322,8 @@ class WidgetBridgeService {
         if (netWorth != null) 'netWorth': netWorth,
         if (netWorth != null && netWorthAt != null)
           'netWorthUpdatedAt': _iso8601Seconds(netWorthAt),
+        if (await _appPaychecks() case final paychecks when paychecks.isNotEmpty)
+          'paychecks': paychecks,
         'accounts': [
           for (final a in accounts)
             if (a.status == null || a.status == 'active')
