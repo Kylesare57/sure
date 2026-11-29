@@ -50,10 +50,11 @@ void main() {
 
   group('PaySchedule.isPayroll', () {
     test('needs every word, any case, ignoring commas', () {
-      const s = PaySchedule(anchorDay: '2026-11-06');
-      expect(s.isPayroll('ASF, DBA Insperi (PAYROLL) XXXXX8654'), isTrue);
-      expect(s.isPayroll('External Deposit ASF, DBA Insperi ty - payroll'), isTrue);
-      expect(s.isPayroll('Insperi refund'), isFalse);
+      const s = PaySchedule(anchorDay: '2026-11-06', payrollMatch: 'Acme, PAYROLL');
+      expect(s.isPayroll('ACME CORP (PAYROLL) XXXXX8654'), isTrue);
+      expect(s.isPayroll('External Deposit Acme Corp - payroll'), isTrue);
+      expect(s.isPayroll('Acme refund'), isFalse);
+      expect(const PaySchedule(anchorDay: '2026-11-06').isPayroll('PAYROLL'), isFalse);
       expect(const PaySchedule(anchorDay: '2026-11-06', payrollMatch: ' , ').isPayroll('x'), isFalse);
     });
   });
