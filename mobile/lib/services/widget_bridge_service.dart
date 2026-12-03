@@ -218,7 +218,7 @@ class WidgetBridgeService {
   /// each account whose schedule simulates weekly pay, as {day, cents}. Lets
   /// the widget hold back half a paycheck even when it can't fetch on its own.
   Future<Map<String, Map<String, Object>>> _appPaychecks() async {
-    final schedules = await getPaydays();
+    final schedules = await getPaydays() ?? const <String, PaySchedule>{};
     final since = PaySchedule.isoDay(DateTime.now().subtract(const Duration(days: 21)));
     final found = <String, Map<String, Object>>{};
     for (final entry in schedules.entries) {
